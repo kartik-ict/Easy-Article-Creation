@@ -7,6 +7,7 @@ use App\Services\CurrencyService;
 use App\Http\Controllers\Controller;
 use App\Services\TaxDetailService;
 use App\Services\TaxService;
+use App\Services\BolProductContentService;
 use App\Models\ProductLog;
 use GuzzleHttp\Client;
 use Illuminate\Http\Request;
@@ -23,10 +24,11 @@ class ProductController extends Controller
     private $currencyId;
     private $taxId;
     private $taxDetail;
+    private $bolProductContentService;
 
     private $client;
 
-    public function __construct(ShopwareProductService $shopwareProductService, ShopwareAuthService $shopwareApiService, CurrencyService $currencyId, TaxService $taxId, TaxDetailService $taxDetail, Client $client)
+    public function __construct(ShopwareProductService $shopwareProductService, ShopwareAuthService $shopwareApiService, CurrencyService $currencyId, TaxService $taxId, TaxDetailService $taxDetail, Client $client, BolProductContentService $bolProductContentService)
     {
         $this->shopwareProductService = $shopwareProductService;
         $this->shopwareApiService = $shopwareApiService;
@@ -34,6 +36,7 @@ class ProductController extends Controller
         $this->taxId = $taxId;
         $this->taxDetail = $taxDetail;
         $this->client = new Client();
+        $this->bolProductContentService = $bolProductContentService;
     }
 
     public function index(Request $request)
@@ -116,51 +119,54 @@ class ProductController extends Controller
         // Make API request using the common function
         $product = $this->shopwareApiService->makeApiRequest('POST', '/api/search/product?inheritance=true', $payload);
         if (!$product['data']) {
-            $apiKey = '7a507de2-fc1d-4eaf-88ff-f1401d2c155b';
-            $site = 'bol.com';
-            $fallbackUrl = "https://api.shoppingscraper.com/info";
-            $fallbackUrlPrice = "https://api.shoppingscraper.com/offers";
-            $client = new Client();
-
+            // DGM-322: Shopping Scraper replaced with Bol's own Catalog Product Content API +
+            // Product Assets API + price-star-boundaries, via BolProductContentService. Confirmed
+            // via live test calls (2026-12-07) that this works for ANY EAN, not just products DGM
+            // already sells — same coverage the scraper had. See DGM-322.md for full detail.
             try {
-                /*                Dayanamic product data*/
-                $response = $client->request('GET', $fallbackUrl, [
-                    'query' => [
-                        'site' => $site,
-                        'ean' => $ean,
-                        'api_key' => $apiKey
-                    ]
-                ]);
-                $product = json_decode($response->getBody(), true);
-                if ($product['results']) {
-                    $responsePrice = $client->request('GET', $fallbackUrlPrice, [
-                        'query' => [
-                            'site' => $site,
-                            'ean' => $product['results']['0']['ean'] ?? $ean,
-                            'api_key' => $apiKey
-                        ]
-                    ]);
+                $catalogContent = $this->bolProductContentService->getCatalogContent($ean);
 
-                    $productPrice = json_decode($responsePrice->getBody(), true);
-                    /* Dayanamic product data */
-                    // $product['results']['0']['categories'] = ["Oordopjes1"]; // for testing
-                    $productData = [
-                        'name' => $product['results']['0']['title'],
-                        'ean' => $product['results']['0']['ean'] ?? $ean,
-                        'stock' => 0,
-                        'id' => '',
-                        'productData' => $product['results'],
-                        'productPriceData' => $productPrice['results'],
-                        'taxData' => $this->taxDetail->getTaxDetail(),
-                        'included' => '',
-                        'bol' => true,
-                        'custom_fields' => $this->getCustomFieldData(),
-                    ];
-                    return response()->json(['product' => $productData], 200);
-                } else {
+                if ($catalogContent === null) {
                     return response()->json(['error' => 'Product not found', 'custom_fields' => $this->getCustomFieldData()], 404);
                 }
-            } catch (RequestException $e) {
+
+                $title = $this->bolProductContentService->getAttributeValue($catalogContent, 'Title');
+                $description = $this->bolProductContentService->getAttributeValue($catalogContent, 'Description');
+                $brand = $this->bolProductContentService->getBrand($catalogContent);
+                $images = $this->bolProductContentService->getImages($ean);
+                $priceStarBoundaries = $this->bolProductContentService->getPriceStarBoundaries($ean);
+
+                $productData = [
+                    'name' => $title ?? '',
+                    'ean' => $ean,
+                    'stock' => 0,
+                    'id' => '',
+                    'productData' => [[
+                        'title' => $title,
+                        'description' => $description,
+                        'brand' => $brand,
+                        // GPC chunkId -> Shopware category mapping not yet designed (see
+                        // DGM-322.md "Field mapping" table) — left empty on purpose so the
+                        // existing manual category-search UI (index.blade.php:337-345) stays the
+                        // fallback, same as it already is today when the scraper found none.
+                        'categories' => [],
+                        'images' => $images,
+                        'width' => $this->bolProductContentService->getPackagingLengthCm($catalogContent, 'Width'),
+                        'height' => $this->bolProductContentService->getPackagingLengthCm($catalogContent, 'Height'),
+                        'length' => $this->bolProductContentService->getPackagingLengthCm($catalogContent, 'Length'),
+                        'weight' => $this->bolProductContentService->getPackagingWeightKg($catalogContent),
+                    ]],
+                    'priceStarBoundaries' => $priceStarBoundaries,
+                    'taxData' => $this->taxDetail->getTaxDetail(),
+                    'included' => '',
+                    'bol' => true,
+                    'custom_fields' => $this->getCustomFieldData(),
+                ];
+
+                return response()->json(['product' => $productData], 200);
+            } catch (\Throwable $e) {
+                Log::error('DGM-322: Bol product lookup failed', ['ean' => $ean, 'exception' => $e->getMessage()]);
+
                 return response()->json(['error' => 'Product not found'], 404);
             }
         } else {
@@ -968,6 +974,12 @@ class ProductController extends Controller
             'bolProductListPriceGross' => 'string',
             'bolProductListPriceNet' => 'string',
             'bolProductThumbnail' => 'nullable|string',
+            // DGM-322: JSON-encoded array of image URLs (primary first), ordered, from Bol's
+            // Product Assets API (multiple images, vs. the old scraper's single thumbnail only).
+            // Kept separate from bolProductThumbnail (not removed) — common-bol.js still sets
+            // bolProductThumbnail to the primary image for any code/preview relying on it, this is
+            // purely additive so nothing existing breaks if it's ever absent.
+            'bolProductImages' => 'nullable|string',
             'salesChannelBol' => 'required|array',
             'salesChannelBol.*' => 'required|string',
             'bolTaxId' => 'required|string|regex:/^[0-9a-f]{32}$/',
@@ -999,7 +1011,6 @@ class ProductController extends Controller
         $customFields = $this->setCustomFieldd($validatedData);
 
         $uuid = str_replace('-', '', (string) Str::uuid());
-        $mediaId = str_replace('-', '', (string) Str::uuid());
         $productMediaId = str_replace('-', '', (string) Str::uuid());
 
         $weight = $validatedData['bolPackagingWeight'] ?? 0;
@@ -1007,16 +1018,36 @@ class ProductController extends Controller
         $height = $validatedData['bolPackagingHeight'] ?? 0;
         $length = $validatedData['bolPackagingLength'] ?? 0;
 
-        $imageUrl = $validatedData['bolProductThumbnail'];
-        $fileName = 'test';
+        // DGM-322: supports multiple images (bolProductImages, JSON array, primary first) —
+        // falls back to the single bolProductThumbnail if that field is absent/empty, so this
+        // stays backward compatible with anything still only sending one image.
+        $imageUrls = [];
+        if (!empty($validatedData['bolProductImages'])) {
+            $decoded = json_decode($validatedData['bolProductImages'], true);
+            if (is_array($decoded)) {
+                $imageUrls = array_values(array_filter($decoded, fn ($url) => is_string($url) && $url !== ''));
+            }
+        }
+        if (empty($imageUrls) && !empty($validatedData['bolProductThumbnail'])) {
+            $imageUrls = [$validatedData['bolProductThumbnail']];
+        }
 
-        if ($imageUrl) {
+        // First uploaded image's media id becomes the product's coverId (same as the single-image
+        // behaviour before this change) — generated up front since coverId must be set on the
+        // product-creation payload below, before any media is actually uploaded.
+        $mediaId = str_replace('-', '', (string) Str::uuid());
+        $uploadedMediaIds = [];
+
+        foreach ($imageUrls as $index => $imageUrl) {
+            $thisMediaId = $index === 0 ? $mediaId : str_replace('-', '', (string) Str::uuid());
+            $fileName = 'bol_image_' . ($index + 1);
+
             try {
                 $data = [
-                    'id' => $mediaId,
+                    'id' => $thisMediaId,
                     'name' => pathinfo($imageUrl, PATHINFO_FILENAME),
                 ];
-                $response = $this->shopwareApiService->makeApiRequest('POST', '/api/media', $data);
+                $this->shopwareApiService->makeApiRequest('POST', '/api/media', $data);
 
                 // Step 2: Download the image
                 $imageContent = Http::get($imageUrl)->body();
@@ -1024,7 +1055,7 @@ class ProductController extends Controller
                 file_put_contents($tempFilePath, $imageContent);
 
                 // Step 3: Upload the image to Shopware
-                $uploadUrl = "/api/_action/media/{$mediaId}/upload";
+                $uploadUrl = "/api/_action/media/{$thisMediaId}/upload";
 
                 // Preparing data for the file upload
                 $fileData = [
@@ -1035,11 +1066,22 @@ class ProductController extends Controller
                 ];
 
                 // Sending the file upload request using the makeApiRequest method
-                $uploadResponse = $this->shopwareApiService->makeApiRequest('POST', $uploadUrl, $fileData);
+                $this->shopwareApiService->makeApiRequest('POST', $uploadUrl, $fileData);
                 unlink($tempFilePath); // Clean up the temp file
 
+                $uploadedMediaIds[] = $thisMediaId;
             } catch (\Exception $e) {
-                return response()->json(['error' => $e->getMessage()], 500);
+                if ($index === 0) {
+                    // Primary/cover image failing is treated exactly like the old single-image
+                    // code did: abort with an error, since coverId below depends on it existing.
+                    return response()->json(['error' => $e->getMessage()], 500);
+                }
+
+                // An additional (non-primary) image failing should not block the whole product
+                // creation — this tolerance only applies to the new multi-image capability, which
+                // didn't exist before this change, so it can't be a regression versus today's
+                // single-image behaviour. Skip and continue with whichever images did upload.
+                Log::warning('DGM-322: additional image upload failed, skipping', ['url' => $imageUrl, 'exception' => $e->getMessage()]);
             }
         }
 
@@ -1138,14 +1180,21 @@ class ProductController extends Controller
                         "0 → {$validatedData['bolStock']} → {$binLocationName}"
                     );
                 }
-                $productMediaData = [
-                    'id' => $productMediaId,
-                    'productId' => $uuid,
-                    'mediaId' => $mediaId,
-                    'position' => 1,
-                ];
 
-                $response = $this->shopwareApiService->makeApiRequest('POST', '/api/product-media', $productMediaData);
+                // DGM-322: one product-media row per uploaded image (position = upload order,
+                // primary first). $productMediaId (generated above, pre-product-creation) is
+                // reused for the first/cover image to match the coverId already set on the
+                // product payload — every other image gets its own fresh id.
+                foreach ($uploadedMediaIds as $position => $uploadedMediaId) {
+                    $productMediaData = [
+                        'id' => $position === 0 ? $productMediaId : str_replace('-', '', (string) Str::uuid()),
+                        'productId' => $uuid,
+                        'mediaId' => $uploadedMediaId,
+                        'position' => $position + 1,
+                    ];
+
+                    $this->shopwareApiService->makeApiRequest('POST', '/api/product-media', $productMediaData);
+                }
 
                 return response()->json([
                     'success' => true,
@@ -2038,6 +2087,118 @@ class ProductController extends Controller
         ]);
 
         return response()->json(['message' => __('product.variant_deleted_successfully')]);
+    }
+
+    /**
+     * DGM-323 — when EAC deletes a variant, Shopware does not automatically uncheck
+     * that option's checkbox on the parent's "Generate variants" screen
+     * (product_configurator_setting is never touched by a variant delete). The stale
+     * checkbox stays selected indefinitely, and if the variant generator is ever run
+     * fully again, it recreates a variant for every old checkbox still selected — the
+     * cause of the recurring "floating variants" complaints.
+     *
+     * Captures the variant's own option ids and parentId BEFORE delegating to the
+     * untouched deleteVariantSafe/deleteVariant, then — only once that delete actually
+     * succeeds — removes the matching product_configurator_setting row for each
+     * captured option, but only when no other live sibling variant in the same
+     * product family still uses that option value. A new, isolated method per
+     * Kartik's instruction; deleteVariant/deleteVariantSafe's own logic (stock check,
+     * order check, delete, audit log) is untouched.
+     *
+     * In scope: EAC-initiated deletes only (this endpoint). A variant deleted directly
+     * in Shopware admin is not covered — EAC has no webhook/listener for Shopware-side
+     * product changes and does not need one for this ticket's scope.
+     */
+    public function deleteVariantAndClearConfigurator(Request $request)
+    {
+        $validatedData = $request->validate([
+            'product_id' => 'required|string|regex:/^[0-9a-f]{32}$/',
+        ]);
+        $productId = $validatedData['product_id'];
+
+        $product = $this->shopwareApiService->makeApiRequest('GET', "/api/product/{$productId}");
+        if (!isset($product['data'])) {
+            return response()->json(['errors' => __('product.failed_to_update_product')], 404);
+        }
+
+        $parentId = $product['data']['attributes']['parentId'] ?? null;
+        $optionIds = $product['data']['attributes']['optionIds'] ?? [];
+
+        $deleteResponse = $this->deleteVariantSafe($request);
+
+        if ($deleteResponse->getStatusCode() !== 200 || empty($parentId) || empty($optionIds)) {
+            return $deleteResponse;
+        }
+
+        $this->clearOrphanedConfiguratorOptions($parentId, $optionIds, $productId);
+
+        return $deleteResponse;
+    }
+
+    /**
+     * DGM-323 — for each option id the just-deleted variant had, checks whether any
+     * other live variant in the same product family still uses it; if none do, removes
+     * the matching product_configurator_setting row from the parent so its checkbox
+     * clears. Uses the same family-lookup technique already used elsewhere in this
+     * controller (parentId OR id = family root, associations.options) and the same
+     * search+delete pattern already used by rollbackVariantCreation() for this exact
+     * entity, so the deleted variant itself (already gone by the time this runs) is
+     * never counted as a "still using it" sibling.
+     */
+    private function clearOrphanedConfiguratorOptions(string $parentId, array $deletedVariantOptionIds, string $deletedProductId): void
+    {
+        $family = $this->shopwareApiService->makeApiRequest('POST', '/api/search/product?inheritance=true', [
+            'filter' => [
+                [
+                    'type' => 'multi',
+                    'operator' => 'or',
+                    'queries' => [
+                        ['type' => 'equals', 'field' => 'id', 'value' => $parentId],
+                        ['type' => 'equals', 'field' => 'parentId', 'value' => $parentId],
+                    ],
+                ],
+            ],
+            'associations' => ['options' => []],
+            'limit' => 500,
+        ]);
+
+        $optionIdsStillInUse = [];
+        foreach (($family['data'] ?? []) as $member) {
+            if ($member['id'] === $deletedProductId) {
+                continue;
+            }
+            if (empty($member['attributes']['parentId'])) {
+                continue; // skip the parent row itself
+            }
+            foreach (($member['attributes']['optionIds'] ?? []) as $optionId) {
+                $optionIdsStillInUse[$optionId] = true;
+            }
+        }
+
+        $orphanedOptionIds = array_values(array_diff($deletedVariantOptionIds, array_keys($optionIdsStillInUse)));
+        if (empty($orphanedOptionIds)) {
+            return;
+        }
+
+        $searchResponse = $this->shopwareApiService->makeApiRequest('POST', '/api/search/product-configurator-setting', [
+            'filter' => [
+                [
+                    'type' => 'multi',
+                    'operator' => 'and',
+                    'queries' => [
+                        ['type' => 'equals', 'field' => 'productId', 'value' => $parentId],
+                        ['type' => 'equalsAny', 'field' => 'optionId', 'value' => $orphanedOptionIds],
+                    ],
+                ],
+            ],
+        ]);
+
+        foreach (($searchResponse['data'] ?? []) as $settingRow) {
+            $settingId = $settingRow['id'] ?? null;
+            if ($settingId) {
+                $this->shopwareApiService->makeApiRequest('DELETE', "/api/product-configurator-setting/{$settingId}");
+            }
+        }
     }
 
 

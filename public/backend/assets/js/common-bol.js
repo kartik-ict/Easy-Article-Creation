@@ -464,11 +464,17 @@ $('#nextBolBtn').on('click', function () {
     $('#stepBol3').show();
 
 
+    // DGM-322: source changed from Shopping Scraper to Bol's Catalog Product Content API +
+    // Product Assets API + price-star-boundaries. Field shapes are different from the old
+    // scraper's — width/height/length/weight now arrive already converted to cm/kg (no more
+    // regex-parsing free-text spec strings), and there's no equivalent "sku" or stock-availability
+    // signal from Bol's catalog data, so those stay blank for manual entry same as any field the
+    // old scraper also sometimes couldn't find.
     if (Array.isArray(bolApiResponse.product.productData)) {
         bolApiResponse.product.productData.forEach(product => {
-            $('#bolProductName').val(product.title);
+            $('#bolProductName').val(product.title ?? '');
             $('#bolProductEanNumber').val(ean);
-            $('#bolProductSku').val(product.sku);
+            $('#bolProductSku').val('');
             $('#bolProductManufacturer').val(selectedManufacturerName);
             $('#bolProductManufacturerId').val(selectedManufacturer);
             $('#bolProductCategories').val(selectedCategoryName);
@@ -478,52 +484,81 @@ $('#nextBolBtn').on('click', function () {
                 $('#bolProductDescription').summernote('code', desc);
             }
 
-            if (product.specs && typeof product.specs["Verpakking breedte"] === "string") {
-                $('#bolPackagingWidth').val(product.specs["Verpakking breedte"].match(/\d+/) ? parseInt(product.specs["Verpakking breedte"].match(/\d+/)[0], 10) : 0);
-            } else {
-                $('#bolPackagingWidth').val(0);
-            }
+            $('#bolPackagingWidth').val(product.width ?? 0);
+            $('#bolPackagingHeight').val(product.height ?? 0);
+            $('#bolPackagingLength').val(product.length ?? 0);
+            $('#bolPackagingWeight').val(product.weight ?? 0);
 
-            if (product.specs && typeof product.specs["Verpakking hoogte"] === "string") {
-                $('#bolPackagingHeight').val(product.specs["Verpakking hoogte"].match(/\d+/) ? parseInt(product.specs["Verpakking hoogte"].match(/\d+/)[0], 10) : 0);
-            } else {
-                $('#bolPackagingHeight').val(0);
-            }
-
-            if (product.specs && typeof product.specs["Verpakking lengte"] === "string") {
-                $('#bolPackagingLength').val(product.specs["Verpakking lengte"].match(/\d+/) ? parseInt(product.specs["Verpakking lengte"].match(/\d+/)[0], 10) : 0);
-            } else {
-                $('#bolPackagingLength').val(0);
-            }
-
-            if (product.specs && typeof product.specs["Verpakkingsgewicht"] === "string") {
-                $('#bolPackagingWeight').val(product.specs["Verpakkingsgewicht"].match(/\d+/) ? (parseInt(product.specs["Verpakkingsgewicht"].match(/\d+/)[0], 10) / 1000).toFixed(2) : 0);
-            } else {
-                $('#bolPackagingWeight').val(0);
-            }
-            $('#bolProductThumbnail').attr('src', product.thumbnail ?? "");
+            const images = Array.isArray(product.images) ? product.images : [];
+            const allImageUrls = images.map(image => image.url).filter(url => !!url);
+            // DGM-322 follow-up: Bol can return more images than staff wants on the product —
+            // cap what's shown/saved by default to 3 (first 3, primary first), staff can still
+            // remove any of those 3 via the gallery before saving. setBolProductImages() keeps
+            // #bolProductThumbnail (hidden) and the bolProductImages hidden field in sync with
+            // whatever remains after removals.
+            setBolProductImages(allImageUrls.slice(0, 3));
         });
 
-        const taxRate = 21;//bolApiResponse.product.taxData.attributes.taxRate;
-        const bolOffers = bolApiResponse.product.productPriceData
-            .map(product => product.offers)
-            .flat()
-            .filter(offer => offer.sellerName === "Bol");
+        // Bol's price-star-boundaries replace the scraper's old competitor-offer price — a
+        // reference range rather than a single "the" market price, so the median boundary is used
+        // as a starting suggestion staff reviews/edits, same as the old auto-filled price always
+        // was editable before saving. Left untouched (0) if Bol has no pricing history for this EAN.
+        const taxRate = 21;
+        const boundaries = Array.isArray(bolApiResponse.product.priceStarBoundaries)
+            ? bolApiResponse.product.priceStarBoundaries
+            : [];
 
+        if (boundaries.length > 0) {
+            const sorted = [...boundaries].sort((a, b) => a.boundaryPrice - b.boundaryPrice);
+            const medianPrice = sorted[Math.floor(sorted.length / 2)].boundaryPrice;
+            const priceNet = medianPrice / (1 + taxRate / 100);
 
-        bolOffers.forEach(productPrice => {
-            const priceNet = productPrice.price / (1 + taxRate / 100);
-            $('#bolProductPrice').val(productPrice.price);
+            $('#bolProductPrice').val(medianPrice);
             $('#bolTotalPrice').val(priceNet.toFixed(2));
-            if (productPrice.availability === 'InStock') {
-                $('#bolAvailable').prop('checked', true);
-                $('#bolAvailable').val('1');
-            }
-            $("#bolProductListPriceGross").val(productPrice.price);
+            $("#bolProductListPriceGross").val(medianPrice);
             $("#bolProductListPriceNet").val(priceNet.toFixed(2));
-        });
+        }
+        // #bolAvailable intentionally left unchecked — Bol's catalog data has no per-seller
+        // stock-availability signal (that's Offer-API territory, which only exists for products
+        // DGM already sells), so staff confirms this manually, same safe default as "we don't know,
+        // don't assume yes."
         $('#full-page-preloader').hide();
     }
+});
+
+// DGM-322 follow-up: single source of truth for which Bol image URLs will actually be saved.
+// Keeps #bolProductThumbnail (hidden, read by the save handler below as the cover/fallback image)
+// and the bolProductImages hidden field in sync with whatever's left after staff removes any.
+function setBolProductImages(imageUrls) {
+    $('#bolProductThumbnail').attr('src', imageUrls[0] ?? "");
+
+    $('#bol-product-form input[name="bolProductImages"]').remove();
+    if (imageUrls.length > 0) {
+        $('#bol-product-form').append(`<input type="hidden" name="bolProductImages" value='${JSON.stringify(imageUrls).replace(/'/g, "&#39;")}' />`);
+    }
+
+    renderBolImagesGallery(imageUrls);
+}
+
+function renderBolImagesGallery(imageUrls) {
+    const $gallery = $('#bolProductImagesGallery');
+    $gallery.empty();
+
+    imageUrls.forEach((url, index) => {
+        $gallery.append(`
+            <div class="bol-image-thumb" data-url="${$('<div>').text(url).html()}" style="position: relative; width: 90px;">
+                <img src="${$('<div>').text(url).html()}" alt="" style="width: 90px; height: 90px; object-fit: cover; border: 1px solid #ddd; border-radius: 4px;">
+                <button type="button" class="remove-bol-image-btn" title="Remove" style="position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; border-radius: 50%; border: none; background: #dc3545; color: #fff; line-height: 1; cursor: pointer;">&times;</button>
+            </div>
+        `);
+    });
+}
+
+$(document).on('click', '.remove-bol-image-btn', function () {
+    const removedUrl = $(this).closest('.bol-image-thumb').data('url');
+    const currentUrls = JSON.parse($('#bol-product-form input[name="bolProductImages"]').val() || '[]');
+    const remainingUrls = currentUrls.filter(url => url !== removedUrl);
+    setBolProductImages(remainingUrls);
 });
 
 $('#saveBolProductData').on('click', function (e) {
