@@ -470,58 +470,68 @@ $('#nextBolBtn').on('click', function () {
     // regex-parsing free-text spec strings), and there's no equivalent "sku" or stock-availability
     // signal from Bol's catalog data, so those stay blank for manual entry same as any field the
     // old scraper also sometimes couldn't find.
-    if (Array.isArray(bolApiResponse.product.productData)) {
-        bolApiResponse.product.productData.forEach(product => {
-            $('#bolProductName').val(product.title ?? '');
-            $('#bolProductEanNumber').val(ean);
-            $('#bolProductSku').val('');
-            $('#bolProductManufacturer').val(selectedManufacturerName);
-            $('#bolProductManufacturerId').val(selectedManufacturer);
-            $('#bolProductCategories').val(selectedCategoryName);
-            $('#bolProductCategoriesId').val(selectedCategory);
-            if ($('#bolProductDescription').length) {
-                const desc = product?.description || '';
-                $('#bolProductDescription').summernote('code', desc);
+    // Hide the preloader in a finally block — previously it only hid inside this
+    // if-block's happy path, so any thrown error (or a productData shape that isn't
+    // an array) left the loading overlay stuck forever even though the fields above
+    // it had already been filled in correctly.
+    try {
+        if (Array.isArray(bolApiResponse.product.productData)) {
+            bolApiResponse.product.productData.forEach(product => {
+                $('#bolProductName').val(product.title ?? '');
+                $('#bolProductEanNumber').val(ean);
+                $('#bolProductSku').val('');
+                $('#bolProductManufacturer').val(selectedManufacturerName);
+                $('#bolProductManufacturerId').val(selectedManufacturer);
+                $('#bolProductCategories').val(selectedCategoryName);
+                $('#bolProductCategoriesId').val(selectedCategory);
+                if ($('#bolProductDescription').length) {
+                    const desc = product?.description || '';
+                    $('#bolProductDescription').summernote('code', desc);
+                }
+
+                $('#bolPackagingWidth').val(product.width ?? 0);
+                $('#bolPackagingHeight').val(product.height ?? 0);
+                $('#bolPackagingLength').val(product.length ?? 0);
+                $('#bolPackagingWeight').val(product.weight ?? 0);
+
+                const images = Array.isArray(product.images) ? product.images : [];
+                const allImageUrls = images.map(image => image.url).filter(url => !!url);
+                // DGM-322 follow-up: Bol can return more images than staff wants on the product —
+                // cap what's shown/saved by default to 3 (first 3, primary first), staff can still
+                // remove any of those 3 via the gallery before saving. setBolProductImages() keeps
+                // #bolProductThumbnail (hidden) and the bolProductImages hidden field in sync with
+                // whatever remains after removals.
+                setBolProductImages(allImageUrls.slice(0, 3));
+            });
+
+            // Bol's price-star-boundaries replace the scraper's old competitor-offer price — a
+            // reference range rather than a single "the" market price, so the median boundary is used
+            // as a starting suggestion staff reviews/edits, same as the old auto-filled price always
+            // was editable before saving. Left untouched (0) if Bol has no pricing history for this EAN.
+            const taxRate = 21;
+            const boundaries = Array.isArray(bolApiResponse.product.priceStarBoundaries)
+                ? bolApiResponse.product.priceStarBoundaries
+                : [];
+
+            if (boundaries.length > 0) {
+                const sorted = [...boundaries].sort((a, b) => a.boundaryPrice - b.boundaryPrice);
+                const medianPrice = sorted[Math.floor(sorted.length / 2)].boundaryPrice;
+                const priceNet = medianPrice / (1 + taxRate / 100);
+
+                $('#bolProductPrice').val(medianPrice);
+                $('#bolTotalPrice').val(priceNet.toFixed(2));
+                $("#bolProductListPriceGross").val(medianPrice);
+                $("#bolProductListPriceNet").val(priceNet.toFixed(2));
             }
-
-            $('#bolPackagingWidth').val(product.width ?? 0);
-            $('#bolPackagingHeight').val(product.height ?? 0);
-            $('#bolPackagingLength').val(product.length ?? 0);
-            $('#bolPackagingWeight').val(product.weight ?? 0);
-
-            const images = Array.isArray(product.images) ? product.images : [];
-            const allImageUrls = images.map(image => image.url).filter(url => !!url);
-            // DGM-322 follow-up: Bol can return more images than staff wants on the product —
-            // cap what's shown/saved by default to 3 (first 3, primary first), staff can still
-            // remove any of those 3 via the gallery before saving. setBolProductImages() keeps
-            // #bolProductThumbnail (hidden) and the bolProductImages hidden field in sync with
-            // whatever remains after removals.
-            setBolProductImages(allImageUrls.slice(0, 3));
-        });
-
-        // Bol's price-star-boundaries replace the scraper's old competitor-offer price — a
-        // reference range rather than a single "the" market price, so the median boundary is used
-        // as a starting suggestion staff reviews/edits, same as the old auto-filled price always
-        // was editable before saving. Left untouched (0) if Bol has no pricing history for this EAN.
-        const taxRate = 21;
-        const boundaries = Array.isArray(bolApiResponse.product.priceStarBoundaries)
-            ? bolApiResponse.product.priceStarBoundaries
-            : [];
-
-        if (boundaries.length > 0) {
-            const sorted = [...boundaries].sort((a, b) => a.boundaryPrice - b.boundaryPrice);
-            const medianPrice = sorted[Math.floor(sorted.length / 2)].boundaryPrice;
-            const priceNet = medianPrice / (1 + taxRate / 100);
-
-            $('#bolProductPrice').val(medianPrice);
-            $('#bolTotalPrice').val(priceNet.toFixed(2));
-            $("#bolProductListPriceGross").val(medianPrice);
-            $("#bolProductListPriceNet").val(priceNet.toFixed(2));
+            // #bolAvailable intentionally left unchecked — Bol's catalog data has no per-seller
+            // stock-availability signal (that's Offer-API territory, which only exists for products
+            // DGM already sells), so staff confirms this manually, same safe default as "we don't know,
+            // don't assume yes."
         }
-        // #bolAvailable intentionally left unchecked — Bol's catalog data has no per-seller
-        // stock-availability signal (that's Offer-API territory, which only exists for products
-        // DGM already sells), so staff confirms this manually, same safe default as "we don't know,
-        // don't assume yes."
+    } catch (error) {
+        console.error('Step 3 product data population failed:', error);
+        alert('Something went wrong while filling in the product details. Please check the browser console and try again.');
+    } finally {
         $('#full-page-preloader').hide();
     }
 });
