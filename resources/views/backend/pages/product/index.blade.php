@@ -820,6 +820,44 @@ const rowProductName = product.attributes.translated?.name || product.attributes
                 });
             });
 
+            // DGM-323 — detaches the handler above and attaches a new one, rather than
+            // editing its body, per Kartik's instruction. Identical except it posts to
+            // deleteVariantAndClearConfigurator (same guarded delete, plus clears the
+            // parent's stale "Generate variants" checkbox for any option no other live
+            // sibling still uses) instead of deleteVariantSafe directly.
+            $(document).off('click', '.variant-delete-btn').on('click', '.variant-delete-btn', function() {
+                if ($(this).is('[disabled]')) {
+                    return;
+                }
+                const productId = $(this).data('product-id');
+                if (!confirm('{{ __('product.confirm_variant_delete') }}')) {
+                    return;
+                }
+                const $btn = $(this);
+                const $row = $btn.closest('tr');
+                $btn.prop('disabled', true);
+                $.ajax({
+                    url: "{{ route('product.deleteVariantAndClearConfigurator') }}",
+                    method: 'POST',
+                    data: {
+                        _token: "{{ csrf_token() }}",
+                        product_id: productId
+                    },
+                    success: function(response) {
+                        $row.remove();
+                        alert(response.message || '{{ __('product.variant_deleted_successfully') }}');
+                    },
+                    error: function(xhr) {
+                        $btn.prop('disabled', false);
+                        let errorMessage = '{{ __('product.failed_to_update_product') }}';
+                        if (xhr.responseJSON && xhr.responseJSON.errors) {
+                            errorMessage = xhr.responseJSON.errors;
+                        }
+                        alert(errorMessage);
+                    }
+                });
+            });
+
             // Ghost-variant cleanup: link the real Conditie option on a variant
             // currently showing as N/A, without needing Shopware admin.
             $(document).on('click', '.conditie-relink-btn', function() {

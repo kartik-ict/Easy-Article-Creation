@@ -268,8 +268,13 @@
                         :</label>
                     <div class="col-md-12">
                         <img src="" name="bolProductThumbnail" id="bolProductThumbnail" alt=""
-                            style="width: 200px">
+                            style="width: 200px; display: none;">
                     </div>
+                    {{-- DGM-322 follow-up: up to 3 images from Bol, each removable before saving.
+                         #bolProductThumbnail above is kept (hidden) as the single source the existing
+                         submit/cover logic in common-bol.js already reads from — this gallery is purely
+                         additive and rendered/managed entirely by JS. --}}
+                    <div id="bolProductImagesGallery" class="d-flex flex-wrap" style="gap: 10px;"></div>
                 </div>
 
             </div>

@@ -155,6 +155,8 @@ Route::group(['prefix' => 'admin'], function () {
         Route::post('/product/variant/delete-safe', [ProductController::class, 'deleteVariantSafe'])->name('product.deleteVariantSafe')->middleware('can:product.create');
         // DGM-309 follow-up — read-only, greys out delete buttons client-side for variants with order history.
         Route::post('/product/variants/check-orders', [ProductController::class, 'checkVariantsHaveOrders'])->name('product.checkVariantsHaveOrders')->middleware('can:product.create');
+        // DGM-323 — new route/function, deleteVariant/deleteVariantSafe untouched per Kartik's instruction.
+        Route::post('/product/variant/delete-clear-configurator', [ProductController::class, 'deleteVariantAndClearConfigurator'])->name('product.deleteVariantAndClearConfigurator')->middleware('can:product.create');
 
         // Product Logs
         Route::get('/product-logs', [\App\Http\Controllers\Backend\ProductLogController::class, 'index'])->name('product-logs.index')->middleware('can:product.create');
