@@ -124,16 +124,21 @@ $('#searchSwManufacturer').on('click', function () {
         headers: {'X-CSRF-TOKEN': csrfToken},
         data: {productManufacturer: productManufacturer},
         success: function (response) {
-            if (response.productManufacturer) {
-                const manufacturerData = response.productManufacturer;
-                const manufacturerName = manufacturerData[0].attributes.translated.name;
-                const manufacturerId = manufacturerData[0].id;
-                const newOption = new Option(manufacturerName, manufacturerId, true, true);
+            try {
+                if (response && response.productManufacturer) {
+                    const manufacturerData = response.productManufacturer;
+                    const manufacturerName = manufacturerData[0].attributes.translated.name;
+                    const manufacturerId = manufacturerData[0].id;
+                    const newOption = new Option(manufacturerName, manufacturerId, true, true);
+                    $('#manufacturer-sw-search').append(newOption).trigger('change');
+                } else {
+                    alert(response?.message || 'Manufacturer not found');
+                }
+            } catch (error) {
+                console.error('Manufacturer search response handling failed:', error);
+                alert('Something went wrong while searching for the manufacturer. Please check the browser console and try again.');
+            } finally {
                 $('#full-page-preloader').hide();
-                $('#manufacturer-sw-search').append(newOption).trigger('change');
-            } else{
-                $('#full-page-preloader').hide();
-                alert(response.message);
             }
         },
         error: function (xhr, status, error) {
@@ -373,6 +378,7 @@ $('#searchSwCategory').on('click', function () {
             // Check if response is actually empty
             if (!response) {
                 console.error('Empty response received from server');
+                $('#full-page-preloader').hide();
                 return;
             }
             if (response.productCategory) {
@@ -417,7 +423,8 @@ $('#createSwCategory').on('click', function () {
 
             // Check if response is actually empty
             if (!response) {
-                // console.error('Empty response received from server');
+                console.error('Empty response received from server');
+                $('#full-page-preloader').hide();
                 return;
             }
             $("#bolCategorySelected").show(); // Hide bolCategorySelected
